@@ -1,6 +1,5 @@
 import subprocess
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 
 from mediarelay.catalog import Catalog
@@ -24,9 +23,10 @@ def test_ptp_imports_jpeg_and_nef_without_optional_summary(tmp_path, monkeypatch
 #1     DSC_0001.JPG                rd    500 KB image/jpeg
 #2     DSC_0001.NEF                rd   9000 KB image/x-nikon-nef
 """
-        assert "--get-file" in args and "--delete-file" not in args
-        path = Path(args[args.index("--filename") + 1])
-        path.write_bytes(contents[args[-1]])
+        assert (
+            "--get-file" in args and "--stdout" in args and "--delete-file" not in args
+        )
+        kwargs["output"].write(contents[args[-1]])
         return ""
 
     relay = SimpleNamespace(

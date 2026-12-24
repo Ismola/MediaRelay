@@ -9,6 +9,7 @@ EnvironmentFile=/etc/mediarelay/network.env
 ExecStart=/opt/mediarelay/venv/bin/mediarelay network
 RuntimeDirectory=mediarelay-network
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
 StateDirectory=mediarelay-network
 StateDirectoryMode=0700
 Restart=on-failure

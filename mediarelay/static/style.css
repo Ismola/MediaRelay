@@ -34,6 +34,8 @@ button { cursor: pointer; border: 1px solid var(--line); border-radius: .65rem; 
 button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 label { display: flex; flex-direction: column; gap: .35rem; margin: .75rem 0; }
 input, textarea, select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: .55rem; padding: .55rem .65rem; }
+input[type="checkbox"] { width: 1.15rem; height: 1.15rem; flex: none; accent-color: var(--accent); }
+.preview-image { display: block; max-width: 100%; max-height: 480px; border-radius: .55rem; }
 textarea { min-height: 13rem; font: .9rem/1.5 ui-monospace, monospace; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
@@ -43,3 +45,19 @@ textarea { min-height: 13rem; font: .9rem/1.5 ui-monospace, monospace; }
 .entry small { display: block; }
 [hidden] { display: none !important; }
 @media (max-width: 500px) { main { margin-top: 1.5rem; } .row { align-items: flex-start; flex-direction: column; } }
+.device-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 1rem; margin-bottom: 1rem; }
+.device-statuses { display: flex; flex-wrap: wrap; gap: .45rem; margin-bottom: .55rem; }
+.status-indicator { display: inline-flex; align-items: center; gap: .45rem; border: 1px solid currentColor; border-radius: 999px; padding: .18rem .65rem; font-size: .86rem; font-weight: 650; }
+.status-indicator::before { content: ''; width: .52rem; height: .52rem; border-radius: 50%; background: currentColor; }
+.status-indicator.online { color: #26744d; }
+.status-indicator.transferring { color: #235d9e; }
+.status-indicator.offline { color: var(--muted); }
+.status-indicator.attention { color: #94620d; }
+.secondary { color: var(--muted); }
+.capacity { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
+.check-label { display: flex; flex-direction: row; align-items: center; }
+@media (prefers-color-scheme: dark) {
+  .status-indicator.online { color: #83d6a5; }
+  .status-indicator.transferring { color: #8bc2fc; }
+  .status-indicator.attention { color: #f0c46e; }
+}

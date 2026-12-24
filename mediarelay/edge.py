@@ -13,17 +13,31 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-from fastapi import Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi import Depends, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
 from prometheus_client import Counter
 from pydantic import Field, SecretStr
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from . import __version__
-from .catalog import Catalog, StorageFull
+from .catalog import Catalog, MultipartCheckpoint, MultipartStopped, StorageFull
 from .connectors import TransferError, endpoint, remote_path, upload
-from .contracts import Contract, EdgeConfig, Policy, Telemetry
+from .contracts import (
+    Checksum,
+    Contract,
+    DeviceActivity,
+    DevicePolicy,
+    DeviceSettings,
+    EdgeConfig,
+    HotspotMode,
+    Identifier,
+    Policy,
+    Rule,
+    Telemetry,
+)
+from .media import IMAGE_EXTENSIONS, PREVIEW_LOCK, thumbnail
+from .rules import Decision, decisions
 from .sources import discover_ptp, mounted_usb, scan_camera, scan_folders
 from .web import application, bearer, private_write, token
 
@@ -39,10 +53,23 @@ HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def serialized(config, *, secrets=False):
-    result = config.model_dump(mode="json")
-    for item, original in zip(result["destinations"], config.destinations, strict=True):
+    result = config.model_dump(mode="json", exclude_defaults=secrets)
+    for item, original in zip(
+        result.get("destinations", []), config.destinations, strict=True
+    ):
         item["secret"] = original.secret.get_secret_value() if secrets else ""
     return result
+
+
+def destination_identity(destination):
+    return json.dumps(
+        [
+            destination.kind,
+            destination.url.rstrip("/"),
+            destination.bucket,
+            destination.region,
+        ]
+    )
 
 
 class Relay:
@@ -72,6 +99,19 @@ class Relay:
         self.cameras = 0
         self.scan_error = None
         self.server_connected = False
+        self.observed_network = {}
+        with self.catalog.connect() as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO destination_identity VALUES (?,?)",
+                [
+                    (item.id, destination_identity(item))
+                    for item in self.config().destinations
+                ],
+            )
+            # Old catalogs may contain jobs for a destination removed before identities were stored.
+            db.execute(
+                "INSERT OR IGNORE INTO destination_identity SELECT DISTINCT destination, '' FROM job"
+            )
 
     def config(self):
         value = self.catalog.get("config")
@@ -82,10 +122,36 @@ class Relay:
             return EdgeConfig.model_validate_json(Path(initial).read_text())
         return EdgeConfig(enable_ptp=os.environ.get("MEDIARELAY_PTP") == "1")
 
-    def save(self, config, local=True):
-        self.catalog.set("config", json.dumps(serialized(config, secrets=True)))
-        if local:
-            self.catalog.set("local_changes", "1")
+    def save(self, config, local, apply_existing):
+        with self.catalog.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for destination in config.destinations:
+                identity = destination_identity(destination)
+                previous = db.execute(
+                    "SELECT endpoint FROM destination_identity WHERE id=?",
+                    (destination.id,),
+                ).fetchone()
+                if previous is not None and previous["endpoint"] != identity:
+                    raise ValueError("Use a new destination ID when changing endpoint")
+                db.execute(
+                    "INSERT OR IGNORE INTO destination_identity VALUES (?,?)",
+                    (destination.id, identity),
+                )
+            db.execute(
+                "INSERT OR REPLACE INTO settings VALUES ('config',?)",
+                (json.dumps(serialized(config, secrets=True)),),
+            )
+            if local:
+                db.execute(
+                    "INSERT OR REPLACE INTO settings VALUES ('local_changes','1')"
+                )
+            if apply_existing:
+                for asset in db.execute("SELECT * FROM asset ORDER BY sha256"):
+                    self.catalog.enqueue_rules(
+                        db,
+                        {**self.catalog.with_metadata(db, asset), "device_id": self.id},
+                        config,
+                    )
         self.scan.set()
 
     def queue(self):
@@ -117,35 +183,87 @@ class Relay:
                     ):
                         camera_failed = True
                 self.scan_error = "camera_unavailable" if camera_failed else None
-            except StorageFull:
-                self.scan_error = "storage_reserve"
+            except StorageFull as exc:
+                self.scan_error = exc.code
             except (OSError, ValueError):
                 self.scan_error = "source_unavailable"
                 LOG.warning("import_failed")
+
+    def destination_for(self, identifier):
+        destination = next(
+            (entry for entry in self.config().destinations if entry.id == identifier),
+            None,
+        )
+        if destination is None:
+            raise TransferError("destination_removed", False)
+        with self.catalog.connect() as db:
+            identity = db.execute(
+                "SELECT endpoint FROM destination_identity WHERE id=?", (identifier,)
+            ).fetchone()
+        if identity is None or identity["endpoint"] != destination_identity(
+            destination
+        ):
+            raise TransferError("destination_changed", False)
+        return destination
+
+    def clean_cancelled_upload(self):
+        with self.catalog.connect() as db:
+            row = db.execute(
+                """SELECT job.id,destination,target,upload_id FROM job JOIN multipart_upload
+                ON multipart_upload.job_id=job.id WHERE status='CANCELLED' AND next_at<=?
+                ORDER BY next_at,job.id LIMIT 1""",
+                (time.time(),),
+            ).fetchone()
+            if row is None:
+                return
+            db.execute(
+                "UPDATE job SET next_at=? WHERE id=?", (time.time() + 300, row["id"])
+            )
+        from .s3 import abort_s3
+
+        try:
+            abort_s3(
+                self.destination_for(row["destination"]),
+                row["target"],
+                row["upload_id"],
+            )
+        except TransferError as exc:
+            LOG.warning(
+                "multipart_cleanup_deferred",
+                extra={"job_id": row["id"], "error": exc.code},
+            )
+        else:
+            with self.catalog.connect() as db:
+                db.execute("DELETE FROM multipart_upload WHERE job_id=?", (row["id"],))
+                db.execute("UPDATE job SET error=NULL WHERE id=?", (row["id"],))
 
     def transfer_loop(self):
         while not self.stop.is_set():
             item = self.catalog.claim()
             if not item:
+                self.clean_cancelled_upload()
                 self.stop.wait(2)
                 continue
             job, asset = item
             asset["device_id"] = self.id
-            destination = next(
-                (
-                    entry
-                    for entry in self.config().destinations
-                    if entry.id == job["destination"]
-                ),
-                None,
-            )
             try:
-                if destination is None:
-                    raise TransferError("destination_removed", False)
+                destination = self.destination_for(job["destination"])
+                if not job["target"]:
+                    raise TransferError("invalid_destination_path", False)
                 file = self.catalog.asset_file(asset["sha256"])
                 if not file.is_file() or file.stat().st_size != asset["size"]:
                     raise TransferError("local_asset_missing", False)
-                reference = upload(destination, asset, file, job["target"])
+                reference = upload(
+                    destination,
+                    asset,
+                    file,
+                    job["target"],
+                    checkpoint=MultipartCheckpoint(self.catalog, job["id"])
+                    if destination.kind == "s3"
+                    else None,
+                )
+            except MultipartStopped:
+                continue
             except (TransferError, OSError) as exc:
                 error = (
                     exc if isinstance(exc, TransferError) else TransferError("local_io")
@@ -156,26 +274,53 @@ class Relay:
                 self.catalog.finish(job, reference=reference)
                 TRANSFERS.labels("completed").inc()
 
-    def report(self):
+    def report(self, extended=False):
+        config = self.config()
+        queue = self.queue()
+        storage = shutil.disk_usage(self.path)
+        network = self.observed_network
         return Telemetry(
             version=__version__,
             revision=int(self.catalog.get("policy_revision", "0")),
             local_changes=self.catalog.get("local_changes") == "1",
-            policy=self.config().policy,
+            policy=config.policy,
             queue=sum(
                 n
-                for state, n in self.queue().items()
+                for state, n in queue.items()
                 if state not in {"COMPLETED", "CANCELLED"}
             ),
             cameras=self.cameras,
-            free_bytes=shutil.disk_usage(self.path).free,
+            free_bytes=storage.free,
+            settings=DeviceSettings(
+                enable_ptp=config.enable_ptp,
+                storage_quota_mib=config.storage_quota_mib,
+                hotspot_mode=config.hotspot_mode or network.get("hotspot_mode"),
+            )
+            if extended
+            else None,
+            activity=DeviceActivity(
+                transferring=queue.get("UPLOADING", 0),
+                waiting=queue.get("QUEUED", 0) + queue.get("RETRY_SCHEDULED", 0),
+                paused=queue.get("PAUSED", 0),
+                failed=queue.get("FAILED", 0),
+                completed=queue.get("COMPLETED", 0),
+                storage_total=storage.total,
+                hotspot_mode=network.get("hotspot_mode"),
+                hotspot_active=network.get("hotspot_active"),
+                internet=network.get("internet"),
+            )
+            if extended
+            else None,
         )
 
     def apply_report(self, response, report, connection):
         with self.lock:
+            current = self.report(extended=report.settings is not None)
             if (
                 self.catalog.get("connection") != connection
-                or self.report().policy != report.policy
+                or current.policy != report.policy
+                or current.settings != report.settings
+                or current.local_changes != report.local_changes
             ):
                 return
             revision = response.get("revision")
@@ -184,14 +329,25 @@ class Relay:
             elif isinstance(revision, int) and revision >= int(
                 self.catalog.get("policy_revision", "0")
             ):
-                policy = Policy.model_validate(response["policy"])
+                policy = DevicePolicy.model_validate(response["policy"])
                 with self.catalog.connect() as db:
                     config = self.config()
-                    if config.policy != policy:
-                        config.policy = policy
+                    updated = config.model_copy(
+                        update={
+                            "policy": Policy.model_validate(
+                                policy.model_dump(exclude={"edge"})
+                            ),
+                            **(
+                                policy.edge.model_dump(exclude_none=True)
+                                if policy.edge
+                                else {}
+                            ),
+                        }
+                    )
+                    if updated != config:
                         db.execute(
                             "INSERT OR REPLACE INTO settings VALUES ('config',?)",
-                            (json.dumps(serialized(config, secrets=True)),),
+                            (json.dumps(serialized(updated, secrets=True)),),
                         )
                     db.executemany(
                         "INSERT OR REPLACE INTO settings VALUES (?,?)",
@@ -201,6 +357,29 @@ class Relay:
                             ("config_conflict", "0"),
                         ],
                     )
+                if (
+                    updated.enable_ptp != config.enable_ptp
+                    or updated.policy != config.policy
+                ):
+                    self.scan.set()
+
+    async def sync_network(self):
+        while True:
+            try:
+                status = await asyncio.to_thread(network_request, "GET", "/status")
+                self.observed_network = status
+                desired = self.config().hotspot_mode
+                if (
+                    desired
+                    and "hotspot_mode" in status
+                    and status["hotspot_mode"] != desired
+                ):
+                    await asyncio.to_thread(
+                        network_request, "POST", "/policy", {"mode": desired}
+                    )
+            except HTTPException:
+                self.observed_network = {}
+            await asyncio.sleep(4)
 
     async def sync(self):
         agent = "MediaRelay-Edge/" + __version__
@@ -229,6 +408,9 @@ class Relay:
                             if self.catalog.get("connection") == connection:
                                 self.catalog.set("connection", json.dumps(settings))
                         else:
+                            info = await client.get(url + "/api/v1/info")
+                            info.raise_for_status()
+                            extended = info.json().get("device_settings") == 1
                             websocket = (
                                 url.replace("https://", "wss://", 1)
                                 + "/api/v1/device/events"
@@ -243,8 +425,10 @@ class Relay:
                                 proxy=None,
                             ) as stream:
                                 while self.catalog.get("connection") == connection:
-                                    report = self.report()
-                                    await stream.send(report.model_dump_json())
+                                    report = self.report(extended=extended)
+                                    await stream.send(
+                                        report.model_dump_json(exclude_none=True)
+                                    )
                                     state = json.loads(
                                         await asyncio.wait_for(stream.recv(), 12)
                                     )
@@ -260,7 +444,7 @@ class Relay:
                                                 with self.catalog.connect() as db:
                                                     db.execute(
                                                         "UPDATE job SET status='QUEUED',next_at=0 "
-                                                        "WHERE status IN ('FAILED','RETRY_SCHEDULED')"
+                                                        "WHERE target<>'' AND status IN ('FAILED','RETRY_SCHEDULED')"
                                                     )
                                             await stream.send(
                                                 json.dumps({"completed": command["id"]})
@@ -298,12 +482,14 @@ async def lifespan(app):
         for worker in workers:
             worker.start()
         connection = asyncio.create_task(relay.sync())
+        network = asyncio.create_task(relay.sync_network())
         try:
             yield
         finally:
             relay.stop.set()
             connection.cancel()
-            await asyncio.gather(connection, return_exceptions=True)
+            network.cancel()
+            await asyncio.gather(connection, network, return_exceptions=True)
 
 
 def edge_stats(request):
@@ -371,13 +557,30 @@ def start_import(relay=Depends(authenticated)):
 
 
 @app.get("/api/v1/assets")
-def assets(offset: int = 0, relay=Depends(authenticated)):
+def assets(
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    limit: int = Query(100, ge=1, le=100),
+    source: Identifier | None = None,
+    extension: str | None = Query(None, pattern=r"^[a-zA-Z0-9]{1,12}$"),
+    relay=Depends(authenticated),
+):
+    filters = []
+    parameters = []
+    if source:
+        filters.append("source=?")
+        parameters.append(source)
+    if extension:
+        filters.append("lower(name) LIKE ?")
+        parameters.append("%." + extension.lower())
+    where = (" WHERE " + " AND ".join(filters)) if filters else ""
     with relay.catalog.connect() as db:
         return [
-            dict(row)
+            relay.catalog.with_metadata(db, row)
             for row in db.execute(
-                "SELECT sha256,size,name,source,imported_at FROM asset ORDER BY imported_at DESC LIMIT 100 OFFSET ?",
-                (max(0, offset),),
+                "SELECT sha256,size,name,source,imported_at FROM asset"
+                + where
+                + " ORDER BY imported_at DESC,sha256 LIMIT ? OFFSET ?",
+                (*parameters, limit, offset),
             )
         ]
 
@@ -398,14 +601,49 @@ def download(checksum: str, relay=Depends(authenticated)):
     )
 
 
+@app.get("/api/v1/assets/{checksum}/thumbnail")
+def asset_preview(checksum: Checksum, relay=Depends(authenticated)):
+    try:
+        from PIL import Image
+    except ModuleNotFoundError as error:
+        raise HTTPException(503, "Preview support unavailable") from error
+
+    with relay.catalog.connect() as db:
+        row = db.execute(
+            "SELECT name,size FROM asset WHERE sha256=?", (checksum,)
+        ).fetchone()
+    if row is None or row["name"].rsplit(".", 1)[-1].lower() not in IMAGE_EXTENSIONS:
+        raise HTTPException(404, "Preview unavailable")
+    if row["size"] > 64 * 1024**2:
+        raise HTTPException(422, "Image too large to preview")
+    if not PREVIEW_LOCK.acquire(blocking=False):
+        raise HTTPException(429, "Another preview is rendering")
+    try:
+        content = thumbnail(relay.catalog.asset_file(checksum))
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise HTTPException(422, "Preview unavailable") from error
+    finally:
+        PREVIEW_LOCK.release()
+    return Response(content, media_type="image/jpeg")
+
+
 @app.get("/api/v1/jobs")
-def jobs(offset: int = 0, relay=Depends(authenticated)):
+def jobs(
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    asset: Checksum | None = None,
+    relay=Depends(authenticated),
+):
+    where, parameters = (" WHERE sha256=?", (asset,)) if asset else ("", ())
     with relay.catalog.connect() as db:
         return [
             dict(row)
             for row in db.execute(
-                "SELECT id,sha256,destination,status,error,attempts FROM job ORDER BY id DESC LIMIT 100 OFFSET ?",
-                (max(0, offset),),
+                """SELECT id,sha256,destination,status,error,attempts,
+                EXISTS (SELECT 1 FROM multipart_upload WHERE job_id=job.id AND phase='uploading')
+                AS multipart_active FROM job"""
+                + where
+                + " ORDER BY id DESC LIMIT 100 OFFSET ?",
+                (*parameters, offset),
             )
         ]
 
@@ -427,12 +665,84 @@ def job_action(job_id: int, change: JobAction, relay=Depends(authenticated)):
     placeholders = ",".join("?" for _ in allowed)
     with relay.catalog.connect() as db:
         updated = db.execute(
-            f"UPDATE job SET status=?,next_at=0 WHERE id=? AND status IN ({placeholders})",
-            (state, job_id, *allowed),
+            f"""UPDATE job SET status=?, next_at=0,
+            error=CASE WHEN ?='CANCELLED' AND EXISTS (SELECT 1 FROM multipart_upload WHERE job_id=job.id)
+            THEN 'multipart_cleanup_pending' ELSE NULL END WHERE id=?
+            AND (status IN ({placeholders}) OR (status='UPLOADING' AND ? IN ('PAUSED','CANCELLED')
+            AND EXISTS (SELECT 1 FROM multipart_upload WHERE job_id=job.id AND phase='uploading')))
+            AND (?='CANCELLED' OR target<>'')""",
+            (state, state, job_id, *allowed, state, state),
         ).rowcount
     if not updated:
         raise HTTPException(409, "Job state has changed")
     return {"status": state}
+
+
+class Preview(Contract):
+    asset: Checksum | None = None
+    rules: list[Rule] | None = Field(default=None, max_length=100)
+
+
+@app.post("/api/v1/rules/preview")
+def preview(body: Preview, relay=Depends(authenticated)):
+    asset = {**DUMMY, "device_id": relay.id, "size": 1536}
+    if body.asset:
+        with relay.catalog.connect() as db:
+            row = db.execute(
+                "SELECT * FROM asset WHERE sha256=?", (body.asset,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "Asset unavailable")
+            asset = {**relay.catalog.with_metadata(db, row), "device_id": relay.id}
+    rules = body.rules if body.rules is not None else relay.config().rules
+    return {"asset": asset["name"], "decisions": list(decisions(rules, asset))}
+
+
+class ManualTransfer(Contract):
+    destination: Identifier
+    assets: list[Checksum] = Field(min_length=1, max_length=100)
+
+
+@app.post("/api/v1/transfers/manual")
+def manual_transfer(body: ManualTransfer, relay=Depends(authenticated)):
+    queued = 0
+    checksums = list(dict.fromkeys(body.assets))
+    with relay.lock, relay.catalog.connect() as db:
+        config = relay.config()
+        if body.destination not in {item.id for item in config.destinations}:
+            raise HTTPException(404, "Destination unavailable")
+        for checksum in checksums:
+            row = db.execute(
+                "SELECT * FROM asset WHERE sha256=?", (checksum,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "Asset unavailable")
+            asset = {**relay.catalog.with_metadata(db, row), "device_id": relay.id}
+            try:
+                target = remote_path(Rule(destination=body.destination).path, asset)
+            except ValueError as exc:
+                raise HTTPException(422, "Invalid destination path") from exc
+            queued += relay.catalog.enqueue(
+                db, checksum, Decision(body.destination, "upload", target, 0)
+            )
+    return {"queued": queued, "existing": len(checksums) - queued}
+
+
+@app.get("/api/v1/storage")
+def storage(relay=Depends(authenticated)):
+    with relay.catalog.connect() as db:
+        total, used = db.execute(
+            "SELECT count(*),coalesce(sum(size),0) FROM asset"
+        ).fetchone()
+    policy = relay.config()
+    return {
+        "assets": total,
+        "used_bytes": used,
+        "free_bytes": shutil.disk_usage(relay.catalog.media).free,
+        "quota_mib": policy.storage_quota_mib,
+        "reserve_mib": policy.policy.min_free_mib,
+        "import_error": relay.scan_error,
+    }
 
 
 @app.get("/api/v1/settings")
@@ -441,7 +751,9 @@ def settings(relay=Depends(authenticated)):
 
 
 @app.put("/api/v1/settings")
-def update_settings(config: EdgeConfig, relay=Depends(authenticated)):
+def update_settings(
+    config: EdgeConfig, apply_existing: bool = True, relay=Depends(authenticated)
+):
     with relay.lock:
         current = relay.config()
         existing = {item.id: item for item in current.destinations}
@@ -480,16 +792,26 @@ def update_settings(config: EdgeConfig, relay=Depends(authenticated)):
             for rule in config.rules:
                 if rule.destination not in ids:
                     raise ValueError("Unknown rule destination")
-                remote_path(rule.path, DUMMY)
+                if rule.action != "ignore":
+                    remote_path(rule.path, DUMMY)
+            relay.save(
+                config,
+                (
+                    current.policy,
+                    current.enable_ptp,
+                    current.storage_quota_mib,
+                    current.hotspot_mode,
+                )
+                != (
+                    config.policy,
+                    config.enable_ptp,
+                    config.storage_quota_mib,
+                    config.hotspot_mode,
+                ),
+                apply_existing,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-
-        relay.save(config, local=current.policy != config.policy)
-        with relay.catalog.connect() as db:
-            for asset in db.execute("SELECT * FROM asset").fetchall():
-                relay.catalog.enqueue_rules(
-                    db, {**dict(asset), "device_id": relay.id}, config
-                )
     return serialized(config)
 
 
@@ -534,7 +856,25 @@ class WiFi(Contract):
 
 @app.get("/api/v1/network")
 def network(relay=Depends(authenticated)):
-    return network_request("GET", "/status")
+    return {
+        **network_request("GET", "/status"),
+        "desired_hotspot_mode": relay.config().hotspot_mode,
+    }
+
+
+class HotspotPolicy(Contract):
+    mode: HotspotMode
+
+
+@app.post("/api/v1/network/policy", status_code=202)
+def set_hotspot_policy(body: HotspotPolicy, relay=Depends(authenticated)):
+    with relay.lock:
+        config = relay.config()
+        if config.hotspot_mode != body.mode:
+            relay.save(
+                config.model_copy(update={"hotspot_mode": body.mode}), True, False
+            )
+    return {"status": "scheduled", "mode": body.mode}
 
 
 @app.get("/api/v1/network/scan")

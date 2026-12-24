@@ -8,7 +8,6 @@ const nav = document.querySelector("#nav");
 const logout = document.querySelector("#logout");
 let access = sessionStorage.getItem("mediarelayAccess") || "";
 let active = "Resumen";
-let revision = null;
 let readDestinations = [];
 let explorer = null;
 
@@ -144,9 +143,133 @@ async function loginView() {
     }));
   }
 }
+function selectField(name, label, options, value) {
+  const wrapper = node("label", label);
+  const control = node("select");
+  control.name = name;
+  for (const [optionValue, text] of options) {
+    const option = node("option", text);
+    option.value = optionValue;
+    control.append(option);
+  }
+  control.value = value;
+  wrapper.append(control);
+  return wrapper;
+}
+
+function checkField(name, label, value) {
+  const wrapper = node("label", label, "check-label");
+  const input = node("input");
+  input.type = "checkbox";
+  input.name = name;
+  input.value = "1";
+  input.checked = value;
+  wrapper.prepend(input);
+  return wrapper;
+}
+
+const hotspotOptions = [["no_internet", "Solo sin acceso a Internet"], ["always", "Siempre encendido"]];
+
 function formatBytes(bytes) {
   return new Intl.NumberFormat("es", { maximumFractionDigits: 1 }).format(bytes / 1073741824) + " GB";
 }
+const galleryQuery = { source: "", extension: "", offset: 0 };
+const galleryPageSize = 24;
+
+async function downloadAsset(asset) {
+  const response = await api("assets/" + asset.sha256);
+  const object = URL.createObjectURL(await response.blob());
+  const link = node("a");
+  link.href = object;
+  link.download = asset.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(object), 10_000);
+}
+
+async function gallery() {
+  const query = new URLSearchParams({offset: galleryQuery.offset, limit: galleryPageSize});
+  for (const key of ["source", "extension"]) {
+    if (galleryQuery[key]) query.set(key, galleryQuery[key]);
+  }
+  const [assets, settings] = await Promise.all([data("assets?" + query), data("settings")]);
+  const selection = new Set();
+  const destination = node("select");
+  for (const item of settings.destinations) {
+    const option = node("option", item.id);
+    option.value = item.id;
+    destination.append(option);
+  }
+  const send = action("Enviar selección", async () => {
+    const result = await data("transfers/manual", "POST", {
+      destination: destination.value, assets: [...selection]
+    });
+    feedback.textContent = `${result.queued} en cola · ${result.existing} ya registrados`;
+  }, true);
+  send.disabled = true;
+  const detail = node("div");
+  const rows = entries(assets, asset => {
+    const buttons = [
+      action("Descargar", () => downloadAsset(asset)),
+      action("Ver transferencias", async () => {
+        const jobs = await data("jobs?asset=" + asset.sha256);
+        detail.replaceChildren(panel(asset.name, entries(jobs, job => entry(
+          job.destination, job.status + (job.error ? " · " + job.error : "")
+        ), "Sin trabajos registrados.")));
+      })
+    ];
+    if (/\.(jpe?g|png|webp)$/i.test(asset.name)) {
+      buttons.unshift(action("Vista previa", async () => {
+        const response = await api("assets/" + asset.sha256 + "/thumbnail");
+        const object = URL.createObjectURL(await response.blob());
+        const image = node("img", undefined, "preview-image");
+        image.alt = asset.name;
+        image.addEventListener("load", () => URL.revokeObjectURL(object), {once: true});
+        image.addEventListener("error", () => URL.revokeObjectURL(object), {once: true});
+        image.src = object;
+        detail.replaceChildren(panel(asset.name, image));
+      }));
+    }
+    const description = [asset.source, asset.metadata.camera_model,
+      asset.metadata.capture_date || new Date(asset.imported_at).toLocaleString()].filter(Boolean).join(" · ");
+    const row = entry(asset.name, description, buttons);
+    if (settings.destinations.length) {
+      const checkbox = node("input");
+      checkbox.type = "checkbox";
+      checkbox.setAttribute("aria-label", "Seleccionar " + asset.name);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) selection.add(asset.sha256);
+        else selection.delete(asset.sha256);
+        send.disabled = selection.size === 0;
+      });
+      row.prepend(checkbox);
+    }
+    return row;
+  }, "No hay archivos para estos filtros.");
+  const navigation = node("div", undefined, "actions");
+  if (galleryQuery.offset > 0) navigation.append(action("Anterior", async () => {
+    galleryQuery.offset -= galleryPageSize;
+    await render();
+  }));
+  if (assets.length === galleryPageSize) navigation.append(action("Siguiente", async () => {
+    galleryQuery.offset += galleryPageSize;
+    await render();
+  }));
+  const actions = node("div", undefined, "actions");
+  if (settings.destinations.length) {
+    destination.setAttribute("aria-label", "Destino del envío");
+    actions.append(destination, send);
+  }
+  view.replaceChildren(panel("Archivos locales", form([
+    field("source", "Origen", "text", galleryQuery.source),
+    field("extension", "Extensión", "text", galleryQuery.extension)
+  ], "Filtrar", async values => {
+    galleryQuery.source = values.source.trim();
+    galleryQuery.extension = values.extension.trim();
+    galleryQuery.offset = 0;
+    await render();
+  }), rows, navigation, actions), detail);
+}
+
 async function edgeView() {
   if (active === "Resumen") {
     const status = await data("status");
@@ -159,22 +282,11 @@ async function edgeView() {
         feedback.textContent = "Importación programada.";
       }, true)));
   } else if (active === "Galería") {
-    const assets = await data("assets");
-    view.replaceChildren(panel("Archivos locales", entries(assets, asset => entry(
-      asset.name, new Date(asset.imported_at).toLocaleString(), [action("Descargar", async () => {
-        const response = await api("assets/" + asset.sha256);
-        const object = URL.createObjectURL(await response.blob());
-        const link = node("a");
-        link.href = object;
-        link.download = asset.name;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(object), 10_000);
-      })]
-    ), "Todavía no hay archivos importados.")));
+    await gallery();
   } else if (active === "Transferencias") {
     const jobs = await data("jobs");
     view.replaceChildren(panel("Cola de transferencias", entries(jobs, job => {
-      const choices = {QUEUED: ["pause", "cancel"], RETRY_SCHEDULED: ["pause", "cancel"], PAUSED: ["resume", "cancel"], FAILED: ["resume", "cancel"]};
+      const choices = {QUEUED: ["pause", "cancel"], RETRY_SCHEDULED: ["pause", "cancel"], PAUSED: ["resume", "cancel"], FAILED: ["resume", "cancel"], UPLOADING: job.multipart_active ? ["pause", "cancel"] : []};
       const labels = {pause: "Pausar", resume: "Reintentar", cancel: "Cancelar"};
       const actions = (choices[job.status] || []).map(command => action(labels[command], async () => {
         await data("jobs/" + job.id, "POST", {action: command});
@@ -201,23 +313,69 @@ async function edgeView() {
     ], "Añadir destino", async values => {
       settings.destinations.push({...values, mode: "PUSH_WITH_VERIFICATION"});
       settings.rules.push({destination: values.id});
-      await data("settings", "PUT", settings);
+      await data("settings?apply_existing=false", "PUT", settings);
       await render();
-      feedback.textContent = "Destino añadido a las reglas de importación.";
+      feedback.textContent = "Destino añadido para futuras importaciones.";
     });
+    const configField = field("config", "Política, destinos y reglas", "textarea", JSON.stringify(settings, null, 2));
+    const applyLabel = node("label", "Evaluar también los archivos importados");
+    const applyExisting = node("input");
+    applyExisting.type = "checkbox";
+    applyLabel.prepend(applyExisting);
+    const preview = node("div");
+    const sample = node("select");
+    const example = node("option", "JPEG de ejemplo");
+    example.value = "";
+    sample.append(example);
+    for (const asset of await data("assets?limit=24")) {
+      const option = node("option", asset.name);
+      option.value = asset.sha256;
+      sample.append(option);
+    }
+    sample.setAttribute("aria-label", "Archivo para simular reglas");
     view.replaceChildren(panel("Destinos", list), panel("Conectar un destino", add),
       panel("Configuración avanzada", form(
-        [field("config", "Política, destinos y reglas", "textarea", JSON.stringify(settings, null, 2))],
+        [configField, applyLabel],
         "Guardar", async values => {
-          await data("settings", "PUT", JSON.parse(values.config));
+          await data("settings?apply_existing=" + applyExisting.checked, "PUT", JSON.parse(values.config));
           await render();
           feedback.textContent = "Configuración guardada.";
         }
-      )));
-
+      ), sample, action("Simular reglas", async () => {
+        const config = JSON.parse(configField.querySelector("textarea").value);
+        const simulation = await data("rules/preview", "POST", {rules: config.rules, asset: sample.value || null});
+        preview.replaceChildren(entries(simulation.decisions, item => entry(
+          item.destination, [item.action, item.target ? decodeURIComponent(item.target) : item.error].filter(Boolean).join(" · ")
+        ), "Las reglas no seleccionan ningún destino para el ejemplo."));
+      }), preview));
+  } else if (active === "Almacenamiento") {
+    const [storage, settings] = await Promise.all([data("storage"), data("settings")]);
+    view.replaceChildren(metrics([
+      ["Archivos", storage.assets], ["Ocupado por el catálogo", formatBytes(storage.used_bytes)],
+      ["Espacio libre", formatBytes(storage.free_bytes)]
+    ]), panel("Límites de importación", form([
+      field("quota", "Cuota del catálogo en MiB (0 = sin cuota)", "number", storage.quota_mib),
+      field("reserve", "Reserva de espacio libre en MiB", "number", storage.reserve_mib)
+    ], "Guardar límites", async values => {
+      settings.storage_quota_mib = Number(values.quota);
+      settings.policy.min_free_mib = Number(values.reserve);
+      await data("settings?apply_existing=false", "PUT", settings);
+      await render();
+      feedback.textContent = "Límites guardados.";
+    })));
   } else if (active === "Red") {
     const network = await data("network");
-    view.replaceChildren(panel("Conectividad local", node("p", network.state), action("Buscar redes", async () => {
+    const policy = network.desired_hotspot_mode || network.hotspot_mode || "no_internet";
+    const state = network.hotspot_active ? "Punto de acceso activo" : "Punto de acceso apagado";
+    const internet = network.internet === true ? "Internet disponible" : network.internet === false ? "Sin acceso a Internet" : "Conectividad en comprobación";
+    const control = panel("Punto de acceso", node("p", state + " · " + internet), form([
+      selectField("mode", "Cuándo activar el hotspot", hotspotOptions, policy),
+      node("p", "El modo permanente dedica esta radio al hotspot. Usa Ethernet u otra interfaz para tener Internet a la vez.")
+    ], "Guardar modo", async values => {
+      await data("network/policy", "POST", values);
+      feedback.textContent = "Modo guardado. La Pi está aplicando el cambio.";
+    }));
+    view.replaceChildren(control, panel("Conectividad local", node("p", network.state), action("Buscar redes", async () => {
       const networks = await data("network/scan");
       feedback.textContent = networks.ssids.join(", ") || "No se detectaron redes.";
     })), panel("Añadir Wi-Fi", node("p", "Al aplicar el cambio puede interrumpirse el punto de acceso."),
@@ -281,6 +439,70 @@ async function readView() {
   view.append(folder);
 }
 
+let dashboardTimer = null;
+
+function clearDashboardTimer() {
+  clearInterval(dashboardTimer);
+  dashboardTimer = null;
+}
+
+function watchDevices(container, update) {
+  clearDashboardTimer();
+  dashboardTimer = setInterval(async () => {
+    try {
+      const devices = await data("devices");
+      if (container.isConnected) update(devices);
+    } catch {
+      // Preserve the last successful view through a temporary connection loss.
+    }
+  }, 8_000);
+}
+
+function deviceStatus(device) {
+  if (device.revoked) return ["Revocada", "offline"];
+  if (!device.online) return ["Desconectada", "offline"];
+  if (device.reported?.activity?.transferring) return ["Transfiriendo", "transferring"];
+  return ["En línea", "online"];
+}
+
+function pendingConfiguration(device) {
+  const desired = device.desired?.edge?.hotspot_mode;
+  return Boolean(device.desired && (device.reported?.revision !== device.revision ||
+    (desired && device.reported?.activity?.hotspot_mode !== desired)));
+}
+
+function deviceSummary(device) {
+  const [label, tone] = deviceStatus(device);
+  const indicator = node("span", label, "status-indicator " + tone);
+  const snapshot = device.reported;
+  const elements = [indicator];
+  if (device.conflict) elements.push(node("span", "Conflicto de configuración", "status-indicator attention"));
+  else if (pendingConfiguration(device)) elements.push(node("span", "Cambios pendientes", "status-indicator attention"));
+  const statuses = node("div", undefined, "device-statuses");
+  statuses.append(...elements);
+  if (!snapshot) return [statuses, node("p", "A la espera del primer estado.")];
+  const activity = snapshot.activity;
+  const lastSeen = device.last_seen ? new Date(device.last_seen).toLocaleString() : "";
+  const caption = node("p", (device.online ? "Última comunicación " : "Último estado recibido ") + lastSeen, "secondary");
+  const facts = metrics([
+    ["Cámaras", snapshot.cameras],
+    ["En transferencia", activity?.transferring ?? "—"],
+    ["En cola", activity?.waiting ?? snapshot.queue],
+    ["Fallidas", activity?.failed ?? "—"],
+    ["Espacio libre", formatBytes(snapshot.free_bytes)]
+  ]);
+  if (activity?.storage_total) {
+    const disk = node("progress", undefined, "capacity");
+    disk.setAttribute("aria-label", "Ocupación del disco");
+    disk.max = activity.storage_total;
+    disk.value = Math.max(0, activity.storage_total - snapshot.free_bytes);
+    facts.append(disk);
+  }
+  const link = activity?.internet == null ? "" : (activity.internet ? " · Internet disponible" : " · Sin Internet");
+  const hotspot = activity?.hotspot_active == null ? "" : (activity.hotspot_active ? " · Hotspot activo" : " · Hotspot apagado");
+  return [statuses, caption, facts, node("p", "Edge " + snapshot.version + link + hotspot, "secondary")];
+}
+
 async function serverView() {
   if (active === "Explorador") return readView();
   if (active === "Auditoría") {
@@ -290,30 +512,36 @@ async function serverView() {
     ), "Todavía no hay actividad.")));
     return;
   }
-  const devices = await data("devices");
-  const activeDevices = devices.filter(device => !device.revoked);
-  const list = entries(devices, device => entry(
-    device.name, device.revoked ? "Revocado" : (device.online ? "En línea" : "Desconectado") + (device.last_seen ? " · " + new Date(device.last_seen).toLocaleString() : ""),
-    device.revoked ? [] : [action("Gestionar", () => detail(device))]
-  ), "Vincula Edge para ver su estado.");
-  view.replaceChildren(metrics([
-    ["Dispositivos", activeDevices.length], ["En línea", activeDevices.filter(item => item.online).length],
-    ["Cámaras notificadas", activeDevices.reduce((sum, item) => sum + (item.reported?.cameras || 0), 0)]
-  ]), panel("Dispositivos", list), panel("Vincular Edge", form([
-    field("code", "Código temporal", "text")
-  ], "Autorizar", async values => {
+  const dashboard = node("div");
+  function update(devices) {
+    const running = devices.filter(device => !device.revoked);
+    const cards = node("div", undefined, "device-grid");
+    for (const device of devices) {
+      cards.append(panel(device.name, ...deviceSummary(device),
+        ...(device.revoked ? [] : [action("Gestionar", () => detail(device))])));
+    }
+    if (!devices.length) cards.append(panel("Dispositivos", node("p", "Vincula Edge para ver su estado.")));
+    dashboard.replaceChildren(metrics([
+      ["Dispositivos", running.length], ["En línea", running.filter(item => item.online).length],
+      ["Activas", running.filter(item => item.online && item.reported?.activity?.transferring).length]
+    ]), cards);
+  }
+  update(await data("devices"));
+  view.replaceChildren(dashboard, panel("Añadir Raspberry Pi", form([
+    field("code", "Código temporal de vinculación", "text")
+  ], "Vincular dispositivo", async values => {
     await data("pair/approve", "POST", {code: values.code.trim()});
     await render();
   })));
+  watchDevices(dashboard, update);
 }
+
 function detail(device) {
-  revision = device.revision;
-  const reported = device.reported;
-  const current = reported ? `${reported.cameras} cámaras · ${reported.queue} transferencias pendientes · ${formatBytes(reported.free_bytes)} libres` : "A la espera del primer estado.";
+  let currentRevision = device.revision;
+  const summary = node("div");
+  summary.replaceChildren(...deviceSummary(device));
   const command = name => data("devices/" + device.id + "/commands", "POST", {action: name, id: crypto.randomUUID()});
-  const header = panel(device.name, node("p", current), node("p", device.conflict
-    ? "Hay cambios locales y remotos pendientes de resolver."
-    : reported && reported.revision !== revision ? "Configuración pendiente de aplicar." : ""),
+  const header = panel(device.name, summary,
     action("Buscar cámaras", async () => { await command("camera.scan"); feedback.textContent = "Orden en cola."; }),
     action("Reintentar transferencias", async () => { await command("sync.retry"); feedback.textContent = "Orden en cola."; }),
     action("Revocar dispositivo", async () => {
@@ -322,22 +550,40 @@ function detail(device) {
         await render();
       }
     }));
-  view.replaceChildren(action("Volver a dispositivos", render), header);
-  if (device.desired) {
-    view.append(panel("Configuración remota", form([
-      field("policy", "Política del dispositivo", "textarea", JSON.stringify(device.desired, null, 2))
-    ], "Guardar revisión", async values => {
-      const result = await data("devices/" + device.id + "/desired", "PUT", {revision, policy: JSON.parse(values.policy)});
-      revision = result.revision;
-      feedback.textContent = "Configuración pendiente de aplicar.";
-    })));
-  }
+  const base = device.desired || {};
+  const configured = base.edge || {};
+  const settings = form([
+    checkField("automatic", "Importación automática", base.automatic_import ?? true),
+    checkField("ptp", "Importación desde cámaras PTP", configured.enable_ptp ?? true),
+    field("interval", "Intervalo de escaneo en segundos", "number", base.poll_seconds ?? 30),
+    field("reserve", "Reserva de espacio en MiB", "number", base.min_free_mib ?? 256),
+    field("quota", "Cuota del catálogo en MiB (0 = sin cuota)", "number", configured.storage_quota_mib ?? 0),
+    selectField("hotspot", "Cuándo activar el hotspot", [["", "Conservar el modo actual"], ...hotspotOptions], configured.hotspot_mode || ""),
+    node("p", "Con el modo permanente, esa radio se dedica al hotspot. Usa Ethernet u otra interfaz para tener Internet a la vez.", "secondary")
+  ], "Guardar configuración", async values => {
+    const policy = {...base,
+      automatic_import: values.automatic === "1",
+      poll_seconds: Number(values.interval),
+      min_free_mib: Number(values.reserve),
+      edge: {...configured, enable_ptp: values.ptp === "1", storage_quota_mib: Number(values.quota)}
+    };
+    if (values.hotspot) policy.edge.hotspot_mode = values.hotspot;
+    const result = await data("devices/" + device.id + "/desired", "PUT", {revision: currentRevision, policy});
+    currentRevision = result.revision;
+    feedback.textContent = "Configuración guardada. Se aplicará cuando el dispositivo esté conectado.";
+  });
+  view.replaceChildren(action("Volver a dispositivos", render), header, panel("Configuración remota", settings));
+  watchDevices(summary, devices => {
+    const next = devices.find(item => item.id === device.id);
+    if (next) summary.replaceChildren(...deviceSummary(next));
+  });
 }
 async function render() {
+  clearDashboardTimer();
   feedback.textContent = "";
   nav.replaceChildren();
   if (!edge) readDestinations = await data("read").catch(() => []);
-  const tabs = edge ? ["Resumen", "Galería", "Transferencias", "Destinos y reglas", "Red", "Vinculación"] : ["Resumen", "Auditoría"];
+  const tabs = edge ? ["Resumen", "Galería", "Transferencias", "Destinos y reglas", "Almacenamiento", "Red", "Vinculación"] : ["Resumen", "Auditoría"];
   if (!edge && readDestinations.length) tabs.push("Explorador");
   for (const tab of tabs) {
     const control = action(tab, async () => { active = tab; await render(); });
@@ -351,6 +597,7 @@ async function render() {
   }
 }
 logout.addEventListener("click", async () => {
+  clearDashboardTimer();
   if (!edge) await data("session", "DELETE").catch(() => {});
   showSession("");
   await loginView();

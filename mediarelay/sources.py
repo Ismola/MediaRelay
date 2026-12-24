@@ -15,14 +15,14 @@ FOLDER = re.compile(r"^There (?:are|is) \d+ files? in folder '([^']+)'\.")
 FILE = re.compile(r"^#(\d+)\s+(.+?)\s{2,}.*$")
 
 
-def gphoto(*args, timeout=40, limit=None):
+def gphoto(*args, timeout=40, limit=None, output=subprocess.PIPE):
     command = ["gphoto2", *args]
     if limit is not None:
         command = ["prlimit", f"--fsize={limit}", "--", *command]
     return subprocess.run(
         command,
         env={**os.environ, "LC_ALL": "C"},
-        stdout=subprocess.PIPE,
+        stdout=output,
         stderr=subprocess.DEVNULL,
         encoding="utf-8",
         errors="replace",
@@ -68,7 +68,12 @@ def scan_camera(port, relay, config, force=False):
             ):
                 continue
             key = "ptp:" + digest(source + folder + "/" + name)
-            if not force and relay.catalog.get(key) == line:
+            reference = folder + "/" + name
+            if (
+                not force
+                and relay.catalog.get(key) == line
+                and relay.catalog.seen_source(source, reference)
+            ):
                 continue
             free = shutil.disk_usage(relay.catalog.temp).free
             available = (free - (config.policy.min_free_mib << 20)) // 2
@@ -79,22 +84,28 @@ def scan_camera(port, relay, config, force=False):
                 prefix="camera-", dir=relay.catalog.temp
             ) as staging:
                 temp = Path(staging)
-                gphoto(
-                    "--port",
-                    port,
-                    "--folder",
-                    folder,
-                    "--filename",
-                    str(temp / name.replace("%", "%%")),
-                    "--get-file",
-                    index,
-                    timeout=180,
-                    limit=maximum,
-                )
+                downloaded = temp / name
+                with downloaded.open("wb") as stream:
+                    gphoto(
+                        "--port",
+                        port,
+                        "--folder",
+                        folder,
+                        "--stdout",
+                        "--get-file",
+                        index,
+                        output=stream,
+                        timeout=180,
+                        limit=maximum,
+                    )
+                if downloaded.stat().st_size == 0:
+                    LOG.warning("camera_download_empty")
+                    return False
                 relay.catalog.import_file(
-                    temp, temp / name, source, config, relay.id, folder + "/" + name
+                    temp, downloaded, source, config, relay.id, reference
                 )
-                relay.catalog.set(key, line)
+                if relay.catalog.seen_source(source, reference):
+                    relay.catalog.set(key, line)
         return True
     except (subprocess.SubprocessError, OSError):
         LOG.warning("camera_import_failed")

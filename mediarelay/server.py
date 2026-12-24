@@ -18,7 +18,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import Field, SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from .contracts import Contract, Identifier, PairRequest, Policy, Telemetry
+from .contracts import Contract, DevicePolicy, Identifier, PairRequest, Telemetry
 from .readback import destinations, download_remote, get_destination, list_collection
 from .web import application, bearer, digest, token
 
@@ -167,7 +167,10 @@ def ready(pool=Depends(pool_for)):
 
 @app.get("/api/v1/info")
 def info():
-    return {"registration": os.environ.get("MEDIARELAY_REGISTRATION", "closed")}
+    return {
+        "registration": os.environ.get("MEDIARELAY_REGISTRATION", "closed"),
+        "device_settings": 1,
+    }
 
 
 @app.post("/api/v1/register", status_code=201)
@@ -292,7 +295,7 @@ def devices(account=Depends(owner), pool=Depends(pool_for)):
 
 class Desired(Contract):
     revision: int = Field(ge=0)
-    policy: Policy
+    policy: DevicePolicy
 
 
 @app.put("/api/v1/devices/{device_id}/desired")
@@ -300,13 +303,21 @@ def configure(
     device_id: Identifier, body: Desired, account=Depends(owner), pool=Depends(pool_for)
 ):
     with pool.connection() as db:
-        revision = db.execute(
-            """UPDATE devices SET revision=revision+1,desired=%s
-            WHERE id=%s AND account_id=%s AND revision=%s AND NOT revoked RETURNING revision""",
-            (Jsonb(body.policy.model_dump()), device_id, account, body.revision),
+        device = db.execute(
+            """SELECT desired FROM devices
+            WHERE id=%s AND account_id=%s AND revision=%s AND NOT revoked FOR UPDATE""",
+            (device_id, account, body.revision),
         ).fetchone()
-        if not revision:
+        if not device:
             raise HTTPException(409, "Device or revision unavailable")
+        policy = body.policy.model_dump(mode="json", exclude_none=True)
+        edge = {**(device["desired"] or {}).get("edge", {}), **policy.get("edge", {})}
+        if edge:
+            policy["edge"] = edge
+        revision = db.execute(
+            "UPDATE devices SET revision=revision+1,desired=%s WHERE id=%s RETURNING revision",
+            (Jsonb(policy), device_id),
+        ).fetchone()
         audit(db, account, "config.desired", device_id)
     return revision
 
@@ -407,6 +418,13 @@ def heartbeat(pool, proof, payload):
         revision = device["revision"]
         desired = device["desired"]
         policy = payload.policy.model_dump()
+        edge = (desired or {}).get("edge", {})
+        if payload.settings is not None:
+            policy["edge"] = {**edge, **payload.settings.model_dump(exclude_none=True)}
+            if desired is not None and not edge:
+                desired = {**desired, "edge": policy["edge"]}
+        elif edge:
+            policy["edge"] = edge
         conflict = bool(
             desired is not None
             and payload.local_changes
@@ -425,7 +443,7 @@ def heartbeat(pool, proof, payload):
             (
                 revision,
                 Jsonb(desired),
-                Jsonb(payload.model_dump()),
+                Jsonb(payload.model_dump(exclude_none=True)),
                 conflict,
                 device["id"],
             ),
@@ -437,7 +455,9 @@ def heartbeat(pool, proof, payload):
         ).fetchall()
     return {
         "revision": revision,
-        "policy": desired,
+        "policy": desired
+        if payload.settings is not None
+        else {key: value for key, value in desired.items() if key != "edge"},
         "conflict": conflict,
         "commands": [
             {

@@ -31,6 +31,7 @@ jobs:
           python-version: '3.13'
       - run: pip install '.[server,dev,edge]' pip-audit
       - run: ruff check . && ruff format --check .
+      - run: node --check mediarelay/static/app.js
       - run: pytest -q
       - run: pip-audit --skip-editable
 

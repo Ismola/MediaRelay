@@ -19,6 +19,7 @@ from .web import private_write
 LOG = logging.getLogger(__name__)
 PROFILE_ROOT = Path("/etc/NetworkManager/system-connections")
 NM_ENV = {**os.environ, "LC_ALL": "C"}
+HOTSPOT_MODES = {"no_internet", "always"}
 
 
 def nm(*args, timeout=16):
@@ -69,6 +70,16 @@ class Manager:
         validate_wifi(ssid, password, 0)
         self.hotspot = self.profile(ssid, password, ap=True)
         self.preferred = root / "known"
+        self.mode_file = root / "hotspot-mode"
+        self.hotspot_mode = (
+            self.mode_file.read_text().strip()
+            if self.mode_file.exists()
+            else os.environ.get("MEDIARELAY_HOTSPOT_MODE", "no_internet")
+        )
+        if self.hotspot_mode not in HOTSPOT_MODES:
+            raise ValueError("Invalid hotspot policy")
+        self.hotspot_active = False
+        self.internet_available = None
         self.state = "checking"
         self.wifi_ssid = ssid
         self.online_checks = 0
@@ -185,6 +196,7 @@ class Manager:
             self.state = (
                 "hotspot" if self.active() == self.hotspot[0] else "join_failed"
             )
+            self.hotspot_active = self.state == "hotspot"
             return
         known = (
             json.loads(self.preferred.read_text()) if self.preferred.exists() else []
@@ -194,16 +206,44 @@ class Manager:
         private_write(self.preferred, json.dumps(sorted(known, reverse=True)))
         self.online_checks = 1
         self.offline_checks = 0
+        self.hotspot_active = False
+        self.internet_available = True
         self.state = "online"
+
+    def set_policy(self, mode):
+        if mode not in HOTSPOT_MODES:
+            raise ValueError("Invalid hotspot policy")
+        private_write(self.mode_file, mode + "\n")
+        self.hotspot_mode = mode
+        self.online_checks = 0
+        self.offline_checks = 0
 
     def reconcile(self):
         hotspot = self.hotspot[0]
         active = self.active()
-        if self.internet():
+        if self.hotspot_mode == "always":
+            if active != hotspot:
+                nm(
+                    "connection",
+                    "up",
+                    "uuid",
+                    hotspot,
+                    "ifname",
+                    self.interface,
+                    timeout=25,
+                )
+            self.hotspot_active = True
+            self.state = "hotspot"
+            self.internet_available = self.internet()
+            return
+        self.hotspot_active = active == hotspot
+        self.internet_available = self.internet()
+        if self.internet_available:
             self.online_checks += 1
             self.offline_checks = 0
             if active == hotspot and self.online_checks >= 2:
                 nm("connection", "down", "uuid", hotspot)
+                self.hotspot_active = False
             self.state = "online"
             return
         self.online_checks = 0
@@ -228,6 +268,8 @@ class Manager:
                         timeout=27,
                     )
                     if self.internet():
+                        self.hotspot_active = False
+                        self.internet_available = True
                         self.state = "online"
                         return
                 except subprocess.SubprocessError:
@@ -242,20 +284,27 @@ class Manager:
                 self.interface,
                 timeout=25,
             )
+        self.hotspot_active = True
         self.state = "hotspot"
 
     def work(self):
+        interval = 0
         while True:
             try:
                 try:
-                    request = self.tasks.get(timeout=self.interval)
+                    operation, request = self.tasks.get(timeout=interval)
                 except queue.Empty:
                     self.reconcile()
                 else:
-                    self.join(**request)
+                    if operation == "policy":
+                        self.set_policy(request["mode"])
+                        self.reconcile()
+                    elif self.hotspot_mode == "no_internet":
+                        self.join(**request)
             except (OSError, ValueError, subprocess.SubprocessError):
                 self.state = "error"
                 LOG.warning("network_operation_failed")
+            interval = self.interval
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -278,6 +327,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "state": manager.state,
                     "interface": manager.interface,
                     "hotspot_ssid": manager.wifi_ssid,
+                    "hotspot_mode": manager.hotspot_mode,
+                    "hotspot_active": manager.hotspot_active,
+                    "internet": manager.internet_available,
                 }
             )
         elif self.path == "/scan":
@@ -304,18 +356,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply({}, 404)
 
     def do_POST(self):
-        if self.path != "/join":
+        if self.path not in {"/join", "/policy"}:
             self.reply({}, 404)
             return
+        manager = self.server.manager
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 1 <= length <= 2048:
                 raise ValueError
             body = json.loads(self.rfile.read(length))
-            validate_wifi(**body)
-            self.server.manager.tasks.put_nowait(body)
+            if self.path == "/policy":
+                if (
+                    not isinstance(body, dict)
+                    or set(body) != {"mode"}
+                    or body["mode"] not in HOTSPOT_MODES
+                ):
+                    raise ValueError
+                manager.tasks.put_nowait(("policy", body))
+            else:
+                validate_wifi(**body)
+                if manager.hotspot_mode == "always":
+                    self.reply({"error": "hotspot_radio_reserved"}, 409)
+                    return
+                manager.tasks.put_nowait(("join", body))
         except (ValueError, TypeError):
-            self.reply({"error": "invalid_wifi"}, 422)
+            self.reply({"error": "invalid_network_request"}, 422)
         except queue.Full:
             self.reply({"error": "network_operation_pending"}, 409)
         else:
