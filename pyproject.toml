@@ -22,6 +22,9 @@ dev = ["pytest>=8,<10", "ruff>=0.12,<1"]
 [project.scripts]
 mediarelay = "mediarelay.__main__:main"
 
+[tool.setuptools]
+packages = ["mediarelay"]
+
 [tool.setuptools.package-data]
 mediarelay = ["static/*", "schema.sql"]
 
