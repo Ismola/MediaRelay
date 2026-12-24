@@ -7,7 +7,8 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest
+from prometheus_client.core import GaugeMetricFamily
 from starlette.responses import Response
 
 STATIC = Path(__file__).parent / "static"
@@ -43,7 +44,16 @@ def private_write(path, data):
         os.close(directory)
 
 
-def application(service, lifespan):
+class Snapshot:
+    def __init__(self, values):
+        self.values = values
+
+    def collect(self):
+        for name, description, value in self.values:
+            yield GaugeMetricFamily(name, description, value=value)
+
+
+def application(service, lifespan, snapshot=None):
     app = FastAPI(
         title=f"MediaRelay {service}", lifespan=lifespan, docs_url=None, redoc_url=None
     )
@@ -89,6 +99,11 @@ def application(service, lifespan):
         expected = os.environ.get("MEDIARELAY_METRICS_TOKEN")
         if not expected or not hmac.compare_digest(bearer(request), expected):
             raise HTTPException(404)
-        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+        metrics = generate_latest()
+        if snapshot:
+            registry = CollectorRegistry()
+            registry.register(Snapshot(snapshot(request)))
+            metrics += generate_latest(registry)
+        return Response(metrics, media_type=CONTENT_TYPE_LATEST)
 
     return app

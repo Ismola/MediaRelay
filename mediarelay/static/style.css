@@ -29,11 +29,11 @@ p { margin: .5rem 0; }
 nav { display: flex; gap: .4rem; overflow: auto; padding: .2rem .15rem .65rem; border-bottom: 1px solid var(--line); }
 nav button { white-space: nowrap; border-color: transparent; background: transparent; }
 nav button[aria-current] { color: var(--text); background: var(--soft); }
-button, input, textarea { font: inherit; }
+button, input, textarea, select { font: inherit; }
 button { cursor: pointer; border: 1px solid var(--line); border-radius: .65rem; padding: .48rem .85rem; background: var(--surface); color: var(--text); min-height: 2.4rem; }
 button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 label { display: flex; flex-direction: column; gap: .35rem; margin: .75rem 0; }
-input, textarea { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: .55rem; padding: .55rem .65rem; }
+input, textarea, select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: .55rem; padding: .55rem .65rem; }
 textarea { min-height: 13rem; font: .9rem/1.5 ui-monospace, monospace; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; }

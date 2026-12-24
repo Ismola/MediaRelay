@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .catalog import StorageFull
 from .web import digest
 
 LOG = logging.getLogger(__name__)
@@ -14,9 +15,12 @@ FOLDER = re.compile(r"^There (?:are|is) \d+ files? in folder '([^']+)'\.")
 FILE = re.compile(r"^#(\d+)\s+(.+?)\s{2,}.*$")
 
 
-def gphoto(*args, timeout=40):
+def gphoto(*args, timeout=40, limit=None):
+    command = ["gphoto2", *args]
+    if limit is not None:
+        command = ["prlimit", f"--fsize={limit}", "--", *command]
     return subprocess.run(
-        ["gphoto2", *args],
+        command,
         env={**os.environ, "LC_ALL": "C"},
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -63,7 +67,14 @@ def scan_camera(port, relay, config, force=False):
             key = "ptp:" + digest(source + folder + "/" + name)
             if not force and relay.catalog.get(key) == line:
                 continue
-            with tempfile.TemporaryDirectory(dir=relay.catalog.temp) as staging:
+            free = shutil.disk_usage(relay.catalog.temp).free
+            available = (free - (config.policy.min_free_mib << 20)) // 2
+            if available <= 0:
+                raise StorageFull
+            maximum = min(available, config.policy.max_asset_mib << 20)
+            with tempfile.TemporaryDirectory(
+                prefix="camera-", dir=relay.catalog.temp
+            ) as staging:
                 temp = Path(staging)
                 gphoto(
                     "--port",
@@ -75,6 +86,7 @@ def scan_camera(port, relay, config, force=False):
                     "--get-file",
                     index,
                     timeout=180,
+                    limit=maximum,
                 )
                 relay.catalog.import_file(
                     temp, temp / name, source, config, relay.id, folder + "/" + name

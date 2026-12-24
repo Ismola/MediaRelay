@@ -73,3 +73,9 @@ jobs:
           provenance: mode=max
           cache-from: type=gha,scope=${{ matrix.component }}
           cache-to: type=gha,scope=${{ matrix.component }},mode=max
+      - uses: actions/attest-build-provenance@v2
+        if: github.repository_owner == 'Ismola'
+        with:
+          subject-name: ghcr.io/ismola/mediarelay-${{ matrix.component }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

@@ -71,6 +71,7 @@ class Relay:
         }
         self.cameras = 0
         self.scan_error = None
+        self.server_connected = False
 
     def config(self):
         value = self.catalog.get("config")
@@ -167,8 +168,13 @@ class Relay:
             free_bytes=shutil.disk_usage(self.path).free,
         )
 
-    def apply_report(self, response):
+    def apply_report(self, response, report, connection):
         with self.lock:
+            if (
+                self.catalog.get("connection") != connection
+                or self.report().policy != report.policy
+            ):
+                return
             revision = response.get("revision")
             if response.get("conflict"):
                 self.catalog.set("config_conflict", "1")
@@ -235,8 +241,8 @@ class Relay:
                                     state = json.loads(
                                         await asyncio.wait_for(stream.recv(), 12)
                                     )
-                                    if self.report().policy == report.policy:
-                                        self.apply_report(state)
+                                    self.server_connected = True
+                                    self.apply_report(state, report, connection)
                                     for command in state.get("commands", []):
                                         if datetime.fromisoformat(
                                             command["expires_at"]
@@ -263,7 +269,10 @@ class Relay:
                         TimeoutError,
                         KeyError,
                     ):
+                        self.server_connected = False
                         delay = min(60, delay * 2)
+                else:
+                    self.server_connected = False
                 await asyncio.sleep(delay)
 
 
@@ -290,7 +299,28 @@ async def lifespan(app):
             await asyncio.gather(connection, return_exceptions=True)
 
 
-app = application("Edge", lifespan)
+def edge_stats(request):
+    relay = request.app.state.relay
+    queue = relay.queue()
+    return [
+        ("mediarelay_edge_cameras", "Detected cameras", relay.cameras),
+        (
+            "mediarelay_edge_storage_free_bytes",
+            "Available storage",
+            shutil.disk_usage(relay.path).free,
+        ),
+        (
+            "mediarelay_edge_queue",
+            "Jobs awaiting transfer",
+            sum(
+                queue.get(state, 0)
+                for state in ("QUEUED", "RETRY_SCHEDULED", "PAUSED", "UPLOADING")
+            ),
+        ),
+    ]
+
+
+app = application("Edge", lifespan, edge_stats)
 
 
 def authenticated(request: Request):
@@ -322,6 +352,7 @@ def status(relay=Depends(authenticated)):
             for key in ("url", "name", "code", "paired", "expires_at")
         },
         "config_conflict": relay.catalog.get("config_conflict") == "1",
+        "server_connected": relay.server_connected,
     }
 
 
@@ -463,7 +494,9 @@ def link(body: Link, relay=Depends(authenticated)):
 
 @app.delete("/api/v1/link")
 def unlink(relay=Depends(authenticated)):
-    relay.catalog.set("connection", "{}")
+    with relay.lock:
+        relay.catalog.set("connection", "{}")
+        relay.server_connected = False
     return {"status": "unlinked"}
 
 

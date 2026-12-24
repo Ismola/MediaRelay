@@ -53,7 +53,30 @@ async def lifespan(app):
         pool.close()
 
 
-app = application("Server", lifespan)
+def server_stats(request):
+    with request.app.state.pool.connection() as db:
+        row = db.execute(
+            """SELECT count(*) AS devices,
+               count(*) FILTER (WHERE last_seen > now()-interval '50 seconds') AS online,
+               count(*) FILTER (WHERE conflict) AS conflicts
+            FROM devices WHERE NOT revoked"""
+        ).fetchone()
+    return [
+        ("mediarelay_server_devices", "Active enrolled devices", row["devices"]),
+        (
+            "mediarelay_server_devices_online",
+            "Recently reporting devices",
+            row["online"],
+        ),
+        (
+            "mediarelay_server_config_conflicts",
+            "Devices with a policy conflict",
+            row["conflicts"],
+        ),
+    ]
+
+
+app = application("Server", lifespan, server_stats)
 
 
 @app.exception_handler(PoolTimeout)

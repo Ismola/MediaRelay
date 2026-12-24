@@ -36,6 +36,22 @@ class StorageFull(Exception):
     pass
 
 
+def open_source(folder, parts):
+    """Traverse beneath the trusted mount without following filesystem links."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(folder, flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return os.open(
+            parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor
+        )
+    finally:
+        os.close(descriptor)
+
+
 class Catalog:
     def __init__(self, root):
         self.root = root
@@ -44,7 +60,13 @@ class Catalog:
         self.temp = self.media / ".temporary"
         self.temp.mkdir(mode=0o700, exist_ok=True)
         for incomplete in self.temp.iterdir():
-            if incomplete.is_file() and incomplete.name.startswith("import-"):
+            if (
+                incomplete.name.startswith("camera-")
+                and incomplete.is_dir()
+                and not incomplete.is_symlink()
+            ):
+                shutil.rmtree(incomplete)
+            elif incomplete.is_file() and incomplete.name.startswith("import-"):
                 incomplete.unlink()
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -72,15 +94,8 @@ class Catalog:
         relative = fingerprint_path or path.relative_to(folder).as_posix()
         if path.suffix.lower().lstrip(".") not in config.policy.extensions:
             return False
-        # Reject symlinks in every component and protect against media hotplug races.
-        if folder.is_symlink() or any(
-            parent.is_symlink()
-            for parent in path.parents
-            if parent.is_relative_to(folder)
-        ):
-            return False
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = open_source(folder, path.relative_to(folder).parts)
         except OSError:
             return False
         with os.fdopen(fd, "rb") as stream:

@@ -182,14 +182,36 @@ async function edgeView() {
     }, "Todavía no hay transferencias.")));
   } else if (active === "Destinos y reglas") {
     const settings = await data("settings");
-    view.replaceChildren(panel("Configuración avanzada", form(
-      [field("config", "Política, destinos y reglas", "textarea", JSON.stringify(settings, null, 2))],
-      "Guardar", async values => {
-        await data("settings", "PUT", JSON.parse(values.config));
-        feedback.textContent = "Configuración guardada.";
-        await render();
-      }
-    )));
+    const typeLabel = node("label", "Tipo");
+    const type = node("select");
+    type.name = "kind";
+    for (const [value, name] of [["opencloud", "OpenCloud"], ["immich", "Immich"], ["webdav", "WebDAV"]]) {
+      const option = node("option", name);
+      option.value = value;
+      type.append(option);
+    }
+    typeLabel.append(type);
+    const list = entries(settings.destinations, dest => entry(dest.id, dest.url), "Sin destinos configurados.");
+    const add = form([
+      typeLabel, field("id", "Identificador", "text"), field("url", "URL del destino", "url"),
+      field("username", "Usuario WebDAV", "text"), field("secret", "Token de aplicación", "password")
+    ], "Añadir destino", async values => {
+      settings.destinations.push({...values, mode: "PUSH_WITH_VERIFICATION"});
+      settings.rules.push({destination: values.id});
+      await data("settings", "PUT", settings);
+      await render();
+      feedback.textContent = "Destino añadido a las reglas de importación.";
+    });
+    view.replaceChildren(panel("Destinos", list), panel("Conectar un destino", add),
+      panel("Configuración avanzada", form(
+        [field("config", "Política, destinos y reglas", "textarea", JSON.stringify(settings, null, 2))],
+        "Guardar", async values => {
+          await data("settings", "PUT", JSON.parse(values.config));
+          await render();
+          feedback.textContent = "Configuración guardada.";
+        }
+      )));
+
   } else if (active === "Red") {
     const network = await data("network");
     view.replaceChildren(panel("Conectividad local", node("p", network.state), action("Buscar redes", async () => {
@@ -205,7 +227,7 @@ async function edgeView() {
   } else {
     const status = await data("status");
     const link = status.pairing;
-    const message = link.paired ? "Vinculado a " + link.url : link.code ? "Código temporal " + link.code : "Sin vincular";
+    const message = link.paired ? (status.server_connected ? "Conectado a " : "Vinculado, sin conexión con ") + link.url : link.code ? "Código temporal " + link.code : "Sin vincular";
     view.replaceChildren(panel("Vinculación", node("p", message), form([
       field("url", "URL de MediaRelay Server", "url", link.url || ""), field("name", "Nombre del dispositivo", "text", link.name || "")
     ], "Solicitar código", async values => {
