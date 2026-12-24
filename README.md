@@ -2,6 +2,10 @@
 
 *Distributed media delivery*
 
+> El desarrollo y las imágenes se publican desde dos repositorios independientes.
+> Instala la aplicación para Raspberry Pi desde [MediaRelay Edge](https://github.com/Ismola/MediaRelay-Edge) y el panel central desde [MediaRelay Server](https://github.com/Ismola/MediaRelay-Server).
+> Aquí puedes consultar el código y los lanzamientos anteriores.
+
 MediaRelay Edge importa archivos de cámaras PTP y carpetas Linux. Conserva una copia local y envía los archivos directamente a OpenCloud, WebDAV, Immich o S3 con una cola persistente. MediaRelay Server administra dispositivos y políticas desde PostgreSQL. Edge puede operar de forma autónoma y conserva su configuración después de reiniciar.
 
 ## Primer uso
