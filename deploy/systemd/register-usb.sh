@@ -38,8 +38,12 @@ install -d -m 0755 "$target"
 cat > "$unit_path" <<UNIT
 [Unit]
 Description=MediaRelay USB source $label
+DefaultDependencies=no
 Requires=mediarelay-sources.service
-After=mediarelay-sources.service
+After=local-fs.target mediarelay-sources.service
+Before=umount.target
+Conflicts=umount.target
+JobTimeoutSec=20s
 
 [Mount]
 What=$source

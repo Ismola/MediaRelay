@@ -46,7 +46,10 @@ def discover_ptp():
 
 def scan_camera(port, relay, config, force=False):
     try:
-        summary = gphoto("--port", port, "--summary")
+        try:
+            summary = gphoto("--port", port, "--summary", timeout=12)
+        except subprocess.SubprocessError:
+            summary = ""
         serial = re.search(r"^Serial Number:\s*(.+)$", summary, re.MULTILINE)
         source = "ptp-" + digest(serial[1].strip() if serial else port)[:16]
         listing = gphoto("--port", port, "--list-files")
@@ -92,8 +95,10 @@ def scan_camera(port, relay, config, force=False):
                     temp, temp / name, source, config, relay.id, folder + "/" + name
                 )
                 relay.catalog.set(key, line)
+        return True
     except (subprocess.SubprocessError, OSError):
         LOG.warning("camera_import_failed")
+        return False
 
 
 def mounted_usb(folder):

@@ -110,10 +110,13 @@ class Relay:
                 continue
             try:
                 scan_folders(self, config)
+                camera_failed = False
                 for port in ports:
-                    if not self.stop.is_set():
-                        scan_camera(port, self, config, force)
-                self.scan_error = None
+                    if not self.stop.is_set() and not scan_camera(
+                        port, self, config, force
+                    ):
+                        camera_failed = True
+                self.scan_error = "camera_unavailable" if camera_failed else None
             except StorageFull:
                 self.scan_error = "storage_reserve"
             except (OSError, ValueError):
