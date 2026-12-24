@@ -25,6 +25,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
+          propagation: ${MEDIARELAY_SOURCE_PROPAGATION:-rprivate}
       - /dev/bus/usb:/dev/bus/usb
       - /run/mediarelay-network:/run/mediarelay-network:ro
     tmpfs:

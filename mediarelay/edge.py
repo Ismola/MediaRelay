@@ -24,7 +24,7 @@ from . import __version__
 from .catalog import Catalog, StorageFull
 from .connectors import TransferError, endpoint, remote_path, upload
 from .contracts import Contract, EdgeConfig, Policy, Telemetry
-from .sources import discover_ptp, scan_camera, scan_folders
+from .sources import discover_ptp, mounted_usb, scan_camera, scan_folders
 from .web import application, bearer, private_write, token
 
 LOG = logging.getLogger(__name__)
@@ -349,7 +349,8 @@ def status(relay=Depends(authenticated)):
         "cameras": relay.cameras,
         "queue": relay.queue(),
         "storage_free": shutil.disk_usage(relay.path).free,
-        "sources": list(relay.folders),
+        "sources": list(relay.folders)
+        + [source for root in relay.folders.values() for source in mounted_usb(root)],
         "import_error": relay.scan_error,
         "pairing": {
             key: connection.get(key)

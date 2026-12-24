@@ -96,18 +96,40 @@ def scan_camera(port, relay, config, force=False):
         LOG.warning("camera_import_failed")
 
 
+def mounted_usb(folder):
+    if not folder.is_dir():
+        return {}
+    return {
+        child.name: child
+        for child in folder.iterdir()
+        if re.fullmatch(r"usb-[A-Za-z0-9_-]{1,32}", child.name)
+        and not child.is_symlink()
+        and os.path.ismount(child)
+    }
+
+
 def scan_folders(relay, config):
     for source, folder in relay.folders.items():
         if not folder.is_dir() or folder.is_symlink():
             continue
-        for parent, directories, files in os.walk(folder, followlinks=False):
+        removable = mounted_usb(folder)
+        scan_folder(relay, config, folder, source, removable)
+        for label, mount in removable.items():
+            scan_folder(relay, config, mount, label, ())
+
+
+def scan_folder(relay, config, folder, source, skip):
+    for parent, directories, files in os.walk(folder, followlinks=False):
+        if relay.stop.is_set():
+            return
+        excluded = skip if Path(parent) == folder else ()
+        directories[:] = sorted(
+            d for d in directories if not d.startswith(".") and d not in excluded
+        )
+        for name in sorted(files):
             if relay.stop.is_set():
                 return
-            directories[:] = sorted(d for d in directories if not d.startswith("."))
-            for name in sorted(files):
-                if relay.stop.is_set():
-                    return
-                if not name.startswith("."):
-                    relay.catalog.import_file(
-                        folder, Path(parent) / name, source, config, relay.id
-                    )
+            if not name.startswith("."):
+                relay.catalog.import_file(
+                    folder, Path(parent) / name, source, config, relay.id
+                )

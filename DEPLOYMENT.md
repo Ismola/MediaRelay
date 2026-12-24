@@ -2,7 +2,7 @@
 
 ## Docker y Portainer
 
-En Edge, prepara un directorio con UID/GID 10001, uno de fuentes con permisos de lectura, y `/run/mediarelay-network` para el agente opcional. En Portainer crea un stack Git con `deploy/docker/edge.compose.yml` y configura `MEDIARELAY_ROOT` y `MEDIARELAY_SOURCE_DIR`. Usa un webhook o un intervalo de GitOps con *Re-pull image* y *Force redeployment* para seguir una etiqueta móvil. Para rollback, configura `MEDIARELAY_EDGE_IMAGE` con un digest anterior compatible. Copia el directorio de estado con Edge detenido o usa la API de backup de SQLite y copia los blobs asociados.
+En Edge, prepara un directorio con UID/GID 10001, uno de fuentes con permisos de lectura, y `/run/mediarelay-network` para el agente opcional. En Portainer crea un stack Git con `deploy/docker/edge.compose.yml` y configura `MEDIARELAY_ROOT` y `MEDIARELAY_SOURCE_DIR`. Para registrar unidades USB por UUID, consulta [Hardware](HARDWARE.md). Usa un webhook o un intervalo de GitOps con *Re-pull image* y *Force redeployment* para seguir una etiqueta móvil. Para rollback, configura `MEDIARELAY_EDGE_IMAGE` con un digest anterior compatible. Copia el directorio de estado con Edge detenido o usa la API de backup de SQLite y copia los blobs asociados.
 
 Server usa [server.compose.yml](deploy/docker/server.compose.yml) y un PostgreSQL ya provisionado. Sitúa delante un proxy HTTPS que mantenga `Upgrade` y las conexiones WebSocket. Configura la invitación solo en un gestor de secretos o en Portainer.
 
