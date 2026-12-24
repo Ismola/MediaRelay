@@ -200,7 +200,10 @@ class Relay:
                     )
 
     async def sync(self):
-        async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
+        agent = "MediaRelay-Edge/" + __version__
+        async with httpx.AsyncClient(
+            timeout=12, trust_env=False, headers={"User-Agent": agent}
+        ) as client:
             delay = 2
             while True:
                 connection = self.catalog.get("connection")
@@ -233,6 +236,7 @@ class Relay:
                                 open_timeout=10,
                                 close_timeout=2,
                                 max_size=32_768,
+                                user_agent_header=agent,
                                 proxy=None,
                             ) as stream:
                                 while self.catalog.get("connection") == connection:
@@ -443,11 +447,23 @@ def update_settings(config: EdgeConfig, relay=Depends(authenticated)):
                 dest.url = endpoint(
                     dest.url, allow_http=os.environ.get("MEDIARELAY_ALLOW_HTTP") == "1"
                 )
+                if dest.kind == "s3" and (
+                    not dest.username
+                    or not re.fullmatch(
+                        r"[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]", dest.bucket
+                    )
+                ):
+                    raise ValueError("S3 requires an access key and bucket name")
                 if dest.id in ids:
                     raise ValueError("Duplicate destination")
                 ids.add(dest.id)
                 previous = existing.get(dest.id)
-                if previous and (previous.kind, previous.url) != (dest.kind, dest.url):
+                if previous and (
+                    previous.kind,
+                    previous.url,
+                    previous.bucket,
+                    previous.region,
+                ) != (dest.kind, dest.url, dest.bucket, dest.region):
                     raise ValueError("Use a new destination ID when changing endpoint")
                 if (
                     previous

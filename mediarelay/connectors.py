@@ -1,10 +1,12 @@
 import base64
 import hashlib
 import re
+from contextlib import closing
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Protocol
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -111,24 +113,39 @@ class WebDAV:
             url += "/" + segment
             response = self.client.request("MKCOL", url)
             check(response, {200, 201, 204, 405})
-        url += "/" + segments[-1]
-        with file.open("rb") as stream:
-            response = self.client.put(
-                url,
-                content=iter(lambda: stream.read(CHUNK), b""),
-                headers={
-                    "If-None-Match": "*",
-                    "Content-Length": str(asset["size"]),
-                    "Content-Type": "application/octet-stream",
-                },
-            )
-        if response.status_code == 412 and self.mode == "PUSH_WITH_VERIFICATION":
-            self._verify(url, asset)
-        else:
+        final = url + "/" + segments[-1]
+        staged = url + "/.mediarelay-" + uuid4().hex + ".part"
+        moved = False
+        try:
+            with file.open("rb") as stream:
+                response = self.client.put(
+                    staged,
+                    content=iter(lambda: stream.read(CHUNK), b""),
+                    headers={
+                        "If-None-Match": "*",
+                        "Content-Length": str(asset["size"]),
+                        "Content-Type": "application/octet-stream",
+                    },
+                )
             check(response, {200, 201, 204})
-            if self.mode == "PUSH_WITH_VERIFICATION":
-                self._verify(url, asset)
-        return target
+            response = self.client.request(
+                "MOVE", staged, headers={"Destination": final, "Overwrite": "F"}
+            )
+            if response.status_code == 412 and self.mode == "PUSH_WITH_VERIFICATION":
+                self._verify(final, asset)
+            else:
+                check(response, {201, 204})
+                moved = True
+                if self.mode == "PUSH_WITH_VERIFICATION":
+                    self._verify(final, asset)
+            return target
+        finally:
+            if not moved:
+                # The staging name is unique to this attempt and never denotes the destination object.
+                try:
+                    self.client.delete(staged)
+                except httpx.RequestError:
+                    pass
 
 
 class Immich:
@@ -165,10 +182,72 @@ class Immich:
         return remote
 
 
+def s3_upload(config, asset, file, target):
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    if asset["size"] > 5_000_000_000:
+        raise TransferError("s3_single_put_size_limit", False)
+    key = unquote(target)
+    client = boto3.client(
+        "s3",
+        endpoint_url=config.url,
+        region_name=config.region,
+        aws_access_key_id=config.username,
+        aws_secret_access_key=config.secret.get_secret_value(),
+        config=Config(
+            connect_timeout=config.timeout_seconds,
+            read_timeout=config.timeout_seconds,
+            retries={"total_max_attempts": 1},
+            s3={"addressing_style": "path"},
+        ),
+    )
+    try:
+        try:
+            with file.open("rb") as stream:
+                client.put_object(
+                    Bucket=config.bucket,
+                    Key=key,
+                    Body=stream,
+                    ContentLength=asset["size"],
+                    ContentType="application/octet-stream",
+                    IfNoneMatch="*",
+                )
+        except ClientError as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status != 412 or config.mode != "PUSH_WITH_VERIFICATION":
+                raise
+        if config.mode == "PUSH_WITH_VERIFICATION":
+            result = client.get_object(Bucket=config.bucket, Key=key)
+            checksum = hashlib.sha256()
+            with closing(result["Body"]) as body:
+                if result.get("ContentLength") != asset["size"]:
+                    raise TransferError("remote_conflict", False)
+                for chunk in body.iter_chunks(CHUNK):
+                    checksum.update(chunk)
+            if checksum.hexdigest() != asset["sha256"]:
+                raise TransferError("remote_conflict", False)
+        return key
+    except ClientError as exc:
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if status in {401, 403}:
+            raise TransferError("destination_auth", False) from exc
+        if status in {400, 404, 405, 412, 413}:
+            raise TransferError(f"destination_http_{status}", False) from exc
+        raise TransferError("destination_unavailable") from exc
+    except BotoCoreError as exc:
+        raise TransferError("destination_unavailable") from exc
+    finally:
+        client.close()
+
+
 CONNECTORS = {"opencloud": WebDAV, "webdav": WebDAV, "immich": Immich}
 
 
 def upload(config, asset, file, target):
+    if config.kind == "s3":
+        return s3_upload(config, asset, file, target)
     secret = config.secret.get_secret_value()
     headers = {"x-api-key": secret} if config.kind == "immich" else {}
     auth = (

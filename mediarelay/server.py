@@ -19,6 +19,7 @@ from pydantic import Field, SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from .contracts import Contract, Identifier, PairRequest, Policy, Telemetry
+from .readback import destinations, download_remote, get_destination, list_collection
 from .web import application, bearer, digest, token
 
 ITERATIONS = 600_000
@@ -358,6 +359,37 @@ def events(account=Depends(owner), pool=Depends(pool_for)):
             "SELECT event,device_id,created_at FROM audit WHERE account_id=%s ORDER BY id DESC LIMIT 100",
             (account,),
         ).fetchall()
+
+
+def read_owner(account, pool):
+    with pool.connection() as db:
+        return db.execute(
+            "SELECT email FROM accounts WHERE id=%s", (account,)
+        ).fetchone()["email"]
+
+
+@app.get("/api/v1/read")
+def read_destinations(account=Depends(owner), pool=Depends(pool_for)):
+    return [{"id": item.id} for item in destinations(read_owner(account, pool))]
+
+
+@app.get("/api/v1/read/{identifier}")
+def read_collection(
+    identifier: Identifier,
+    path: str = "",
+    account=Depends(owner),
+    pool=Depends(pool_for),
+):
+    limit(pool, "read:" + str(account), 40)
+    return list_collection(get_destination(read_owner(account, pool), identifier), path)
+
+
+@app.get("/api/v1/read/{identifier}/download")
+def read_original(
+    identifier: Identifier, path: str, account=Depends(owner), pool=Depends(pool_for)
+):
+    limit(pool, "download:" + str(account), 12)
+    return download_remote(get_destination(read_owner(account, pool), identifier), path)
 
 
 def active_device(db, proof):

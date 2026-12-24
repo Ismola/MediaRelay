@@ -45,11 +45,13 @@ class Policy(Contract):
 
 class Destination(Contract):
     id: Identifier
-    kind: Literal["opencloud", "webdav", "immich"]
+    kind: Literal["opencloud", "webdav", "immich", "s3"]
     url: str = Field(max_length=1024)
     username: str = Field(default="", max_length=256)
     secret: SecretStr
     mode: Literal["PUSH_ONLY", "PUSH_WITH_VERIFICATION"] = "PUSH_WITH_VERIFICATION"
+    bucket: str = Field(default="", max_length=63)
+    region: str = Field(default="us-east-1", pattern=r"^[a-z0-9-]{1,32}$")
     timeout_seconds: int = Field(default=90, ge=5, le=900)
 
 

@@ -9,7 +9,7 @@ LABEL org.opencontainers.image.title="MediaRelay" \
 
 FROM base AS edge
 RUN apt-get update && apt-get install -y --no-install-recommends gphoto2 && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir . \
+    && pip install --no-cache-dir '.[edge]' \
     && mkdir -p /state /sources /run/mediarelay-network && chown mediarelay:mediarelay /state
 ENV MEDIARELAY_STATE=/state
 USER 10001:10001
@@ -26,5 +26,5 @@ CMD ["server"]
 
 FROM base AS test
 COPY tests ./tests
-RUN pip install --no-cache-dir '.[server,dev]'
+RUN pip install --no-cache-dir '.[server,dev,edge]'
 CMD ["pytest", "-q"]

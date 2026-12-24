@@ -2,7 +2,7 @@
 
 *Distributed media delivery*
 
-MediaRelay Edge importa archivos de cámaras PTP y carpetas Linux. Conserva una copia local y envía los archivos directamente a OpenCloud, WebDAV o Immich con una cola persistente. MediaRelay Server administra dispositivos y políticas desde PostgreSQL. Edge puede operar de forma autónoma y conserva su configuración después de reiniciar.
+MediaRelay Edge importa archivos de cámaras PTP y carpetas Linux. Conserva una copia local y envía los archivos directamente a OpenCloud, WebDAV, Immich o S3 con una cola persistente. MediaRelay Server administra dispositivos y políticas desde PostgreSQL. Edge puede operar de forma autónoma y conserva su configuración después de reiniciar.
 
 ## Primer uso
 

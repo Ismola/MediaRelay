@@ -27,7 +27,11 @@ install -d -m 0750 /etc/mediarelay
 install -d -m 0700 -o mediarelay -g mediarelay /var/lib/mediarelay
 install -d -m 0755 /opt/mediarelay /run/mediarelay-network /srv/mediarelay/sources
 python3 -m venv /opt/mediarelay/venv
-/opt/mediarelay/venv/bin/pip install --upgrade "$project"
+package=$project
+if [ "$mode" = edge ]; then
+  package="$project[edge]"
+fi
+/opt/mediarelay/venv/bin/pip install --upgrade "$package"
 install -m 0644 "$project/deploy/systemd/70-mediarelay-camera.rules" /etc/udev/rules.d/
 udevadm control --reload
 if [ "$mode" = edge ]; then

@@ -52,8 +52,16 @@ def test_webdav_reconciles_ambiguous_retry_without_overwriting(tmp_path):
             return httpx.Response(405)
         if request.method == "PUT":
             assert request.headers["If-None-Match"] == "*"
+            assert request.url.path.endswith(".part")
             writes.append(request.read())
+            return httpx.Response(201)
+        if request.method == "MOVE":
+            assert request.headers["Overwrite"] == "F"
+            assert request.headers["Destination"].endswith("/photos/fixture.jpg")
             return httpx.Response(412)
+        if request.method == "DELETE":
+            assert request.url.path.endswith(".part")
+            return httpx.Response(204)
         assert request.method == "GET"
         return httpx.Response(200, content=content)
 

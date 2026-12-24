@@ -9,6 +9,8 @@ const logout = document.querySelector("#logout");
 let access = sessionStorage.getItem("mediarelayAccess") || "";
 let active = "Resumen";
 let revision = null;
+let readDestinations = [];
+let explorer = null;
 
 function node(tag, value, className) {
   const item = document.createElement(tag);
@@ -185,7 +187,7 @@ async function edgeView() {
     const typeLabel = node("label", "Tipo");
     const type = node("select");
     type.name = "kind";
-    for (const [value, name] of [["opencloud", "OpenCloud"], ["immich", "Immich"], ["webdav", "WebDAV"]]) {
+    for (const [value, name] of [["opencloud", "OpenCloud"], ["immich", "Immich"], ["webdav", "WebDAV"], ["s3", "S3"]]) {
       const option = node("option", name);
       option.value = value;
       type.append(option);
@@ -194,7 +196,8 @@ async function edgeView() {
     const list = entries(settings.destinations, dest => entry(dest.id, dest.url), "Sin destinos configurados.");
     const add = form([
       typeLabel, field("id", "Identificador", "text"), field("url", "URL del destino", "url"),
-      field("username", "Usuario WebDAV", "text"), field("secret", "Token de aplicación", "password")
+      field("username", "Usuario o ID de clave S3", "text"), field("secret", "Token o clave secreta S3", "password"),
+      field("bucket", "Bucket S3, si corresponde", "text")
     ], "Añadir destino", async values => {
       settings.destinations.push({...values, mode: "PUSH_WITH_VERIFICATION"});
       settings.rules.push({destination: values.id});
@@ -241,7 +244,45 @@ async function edgeView() {
     })));
   }
 }
+async function readView() {
+  const selector = node("div", undefined, "actions");
+  for (const destination of readDestinations) {
+    selector.append(action(destination.id, async () => {
+      explorer = {id: destination.id, path: ""};
+      await readView();
+    }));
+  }
+  view.replaceChildren(panel("Destinos de lectura", selector));
+  if (!explorer) return;
+  const {id, path} = explorer;
+  const prefix = "read/" + encodeURIComponent(id);
+  const items = await data(prefix + "?path=" + encodeURIComponent(path));
+  const folder = panel(path || id, entries(items, item => entry(
+    item.name, item.folder ? "Carpeta" : (item.size ? item.size + " bytes" : "Archivo"),
+    [action(item.folder ? "Abrir" : "Descargar", async () => {
+      if (item.folder) {
+        explorer = {id, path: item.path};
+        await readView();
+        return;
+      }
+      const response = await api(prefix + "/download?path=" + encodeURIComponent(item.path));
+      const object = URL.createObjectURL(await response.blob());
+      const anchor = node("a");
+      anchor.href = object;
+      anchor.download = item.name;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(object), 10_000);
+    })]
+  ), "La carpeta está vacía."));
+  if (path) folder.prepend(action("Subir un nivel", async () => {
+    explorer = {id, path: path.split("/").slice(0, -1).join("/")};
+    await readView();
+  }));
+  view.append(folder);
+}
+
 async function serverView() {
+  if (active === "Explorador") return readView();
   if (active === "Auditoría") {
     const audit = await data("audit");
     view.replaceChildren(panel("Actividad", entries(audit, event => entry(
@@ -295,7 +336,9 @@ function detail(device) {
 async function render() {
   feedback.textContent = "";
   nav.replaceChildren();
+  if (!edge) readDestinations = await data("read").catch(() => []);
   const tabs = edge ? ["Resumen", "Galería", "Transferencias", "Destinos y reglas", "Red", "Vinculación"] : ["Resumen", "Auditoría"];
+  if (!edge && readDestinations.length) tabs.push("Explorador");
   for (const tab of tabs) {
     const control = action(tab, async () => { active = tab; await render(); });
     if (tab === active) control.setAttribute("aria-current", "page");
