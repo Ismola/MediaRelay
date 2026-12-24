@@ -14,6 +14,8 @@ Define `MEDIARELAY_TEST_DB` con el DSN de una base PostgreSQL exclusiva de prueb
 - Raspberry Pi 4B ARM64, Portainer y Docker. Importación de un PNG generado,
   comprobación SHA-256, reinicio de contenedor y persistencia de identidad y
   archivo. Reinicio de la Pi con recuperación automática del stack.
+- Lector USB exFAT. Montaje de solo lectura y propagación al contenedor activo
+  al desmontar y volver a montar. Se importaron 22 archivos multimedia.
 - Punto de acceso WPA2 activado con pérdida simulada de conectividad. Un
   segundo equipo obtuvo DHCP y accedió a Edge por el hotspot. Se restauró la
   conectividad y el perfil Wi-Fi original.
