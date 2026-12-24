@@ -1,0 +1,28 @@
+services:
+  migrate:
+    image: ${MEDIARELAY_SERVER_IMAGE:-ghcr.io/ismola/mediarelay-server:main}
+    command: ["migrate"]
+    environment:
+      MEDIARELAY_DATABASE_URL: ${MEDIARELAY_DATABASE_URL:?Set MEDIARELAY_DATABASE_URL}
+  server:
+    image: ${MEDIARELAY_SERVER_IMAGE:-ghcr.io/ismola/mediarelay-server:main}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      MEDIARELAY_DATABASE_URL: ${MEDIARELAY_DATABASE_URL:?Set MEDIARELAY_DATABASE_URL}
+      MEDIARELAY_REGISTRATION: ${MEDIARELAY_REGISTRATION:-closed}
+      MEDIARELAY_INVITE: ${MEDIARELAY_INVITE:-}
+    ports:
+      - "${MEDIARELAY_SERVER_BIND:-127.0.0.1}:${MEDIARELAY_PORT:-8080}:8080"
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

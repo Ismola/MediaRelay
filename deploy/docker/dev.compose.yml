@@ -1,0 +1,41 @@
+services:
+  database:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: mediarelay
+      POSTGRES_PASSWORD: local-dev-only
+      POSTGRES_DB: mediarelay
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mediarelay"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+  migrate:
+    build: {context: ../.., target: server}
+    image: mediarelay-server:dev
+    command: ["migrate"]
+    environment: &server_env
+      MEDIARELAY_DATABASE_URL: postgresql://mediarelay:local-dev-only@database/mediarelay
+      MEDIARELAY_REGISTRATION: open
+    depends_on:
+      database:
+        condition: service_healthy
+  server:
+    image: mediarelay-server:dev
+    environment: *server_env
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  edge:
+    build: {context: ../.., target: edge}
+    image: mediarelay-edge:dev
+    environment:
+      MEDIARELAY_SOURCES: /sources
+      MEDIARELAY_ALLOW_HTTP: "1"
+    ports: ["127.0.0.1:8081:8080"]
+    volumes:
+      - edge:/state
+      - ../../tests/fixtures:/sources:ro
+volumes:
+  edge:

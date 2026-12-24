@@ -1,0 +1,101 @@
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from .web import digest
+
+LOG = logging.getLogger(__name__)
+PORT = re.compile(r"\b(usb:\d{3},\d{3})\s*$")
+FOLDER = re.compile(r"^There (?:are|is) \d+ files? in folder '([^']+)'\.")
+FILE = re.compile(r"^#(\d+)\s+(.+?)\s{2,}.*$")
+
+
+def gphoto(*args, timeout=40):
+    return subprocess.run(
+        ["gphoto2", *args],
+        env={**os.environ, "LC_ALL": "C"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=True,
+    ).stdout
+
+
+def discover_ptp():
+    if not shutil.which("gphoto2"):
+        return []
+    try:
+        return [
+            match[1]
+            for line in gphoto("--auto-detect").splitlines()
+            if (match := PORT.search(line))
+        ]
+    except (subprocess.SubprocessError, OSError):
+        return []
+
+
+def scan_camera(port, relay, config, force=False):
+    try:
+        summary = gphoto("--port", port, "--summary")
+        serial = re.search(r"^Serial Number:\s*(.+)$", summary, re.MULTILINE)
+        source = "ptp-" + digest(serial[1].strip() if serial else port)[:16]
+        listing = gphoto("--port", port, "--list-files")
+        folder = None
+        for line in listing.splitlines():
+            if match := FOLDER.match(line):
+                folder = match[1]
+                continue
+            match = FILE.match(line)
+            if not match or folder is None:
+                continue
+            index, name = match.groups()
+            if (
+                Path(name).name != name
+                or Path(name).suffix.lower().lstrip(".") not in config.policy.extensions
+            ):
+                continue
+            key = "ptp:" + digest(source + folder + "/" + name)
+            if not force and relay.catalog.get(key) == line:
+                continue
+            with tempfile.TemporaryDirectory(dir=relay.catalog.temp) as staging:
+                temp = Path(staging)
+                gphoto(
+                    "--port",
+                    port,
+                    "--folder",
+                    folder,
+                    "--filename",
+                    str(temp / name.replace("%", "%%")),
+                    "--get-file",
+                    index,
+                    timeout=180,
+                )
+                relay.catalog.import_file(
+                    temp, temp / name, source, config, relay.id, folder + "/" + name
+                )
+                relay.catalog.set(key, line)
+    except (subprocess.SubprocessError, OSError):
+        LOG.warning("camera_import_failed")
+
+
+def scan_folders(relay, config):
+    for source, folder in relay.folders.items():
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for parent, directories, files in os.walk(folder, followlinks=False):
+            if relay.stop.is_set():
+                return
+            directories[:] = sorted(d for d in directories if not d.startswith("."))
+            for name in sorted(files):
+                if relay.stop.is_set():
+                    return
+                if not name.startswith("."):
+                    relay.catalog.import_file(
+                        folder, Path(parent) / name, source, config, relay.id
+                    )
